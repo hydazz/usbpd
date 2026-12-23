@@ -2,6 +2,7 @@
 //!
 //! For example, through the DPM, a device can request certain source capabilities (voltage, current),
 //! or renegotiate the power contract.
+use crate::protocol_layer::message::data::vendor_defined::VdmHeaderStructured;
 use core::future::Future;
 
 use crate::protocol_layer::message::data::request;
@@ -18,6 +19,8 @@ pub enum Event {
     UpdatedSourceCapabilities,
     /// Get Sink capabilities
     RequestSinkCapabilities,
+    /// Initiate a structured discovery request to the port partner.
+    Discover(VdmHeaderStructured),
     /// Get the Remote DRP's Source capabilities
     RequestSourceCapabilities,
     /// Indicate a Vconn swap needs to be done
@@ -41,6 +44,8 @@ pub enum Info {
     NotSupportedReceived,
     /// SPR Sink Capabilities
     SprSinkCapabilities(Option<SinkCapabilities>),
+    /// A matching discovery response, or no response before timeout or interruption.
+    Discovery(Option<(VdmHeaderStructured, heapless::Vec<u32, 6>)>),
     /// EPR Sink Capabilities
     #[cfg(feature = "epr")]
     EprSinkCapabilities(Option<SinkCapabilities>),

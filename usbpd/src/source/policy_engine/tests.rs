@@ -610,3 +610,36 @@ async fn test_pr_swap_to_sink_startup_exits() {
         result
     );
 }
+
+#[tokio::test]
+async fn discovery_uses_the_source_message_counter_and_yields_to_requests() {
+    use super::{VdmHeaderStructured, matches_discovery};
+    let request = VdmHeaderStructured(0xff00_8001);
+    let mut pe = Source::new(DummyDriver::new(), DummySourceDevice, false);
+    for id in 0..4 {
+        pe.state = State::Discover(request);
+        simulate_sink_control_message(&mut pe, ControlMessageType::GoodCRC, id);
+        match id {
+            0 => (),
+            1 => simulate_sink_control_message(&mut pe, ControlMessageType::Reject, 0),
+            2 => simulate_sink_control_message(&mut pe, ControlMessageType::NotSupported, 1),
+            _ => simulate_sink_request(&mut pe, 2, true),
+        }
+        pe.run_step().await.unwrap();
+        let sent = pe.protocol_layer.driver().probe_transmitted_data();
+        assert_eq!(Message::from_bytes(&sent).unwrap().header.message_id(), id);
+        assert_eq!(&sent[2..6], &request.0.to_le_bytes());
+        if id == 3 {
+            assert!(matches!(pe.state, State::NegotiateCapability(_)));
+        } else {
+            assert!(matches!(pe.state, State::Ready));
+        }
+        if id != 0 {
+            pe.protocol_layer.driver().probe_transmitted_data();
+        }
+    }
+    assert!(matches_discovery(request, VdmHeaderStructured(0xff00_8041)));
+    for wrong in [0x8087_8041, 0xff00_8001, 0xff00_8042, 0xff00_805f] {
+        assert!(!matches_discovery(request, VdmHeaderStructured(wrong)));
+    }
+}

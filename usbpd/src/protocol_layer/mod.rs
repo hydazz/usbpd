@@ -865,6 +865,24 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             .await
     }
 
+    /// Initiate a structured VDM with no additional data objects.
+    pub async fn transmit_vdm_request(
+        &mut self,
+        request: message::data::vendor_defined::VdmHeaderStructured,
+    ) -> Result<(), ProtocolError> {
+        let header = Header::new_data(
+            self.default_header,
+            self.counters.tx_message,
+            DataMessageType::VendorDefined,
+            1,
+        );
+        let data = Data::VendorDefined((
+            message::data::vendor_defined::VdmHeader::Structured(request),
+            Vec::new(),
+        ));
+        self.transmit(Message::new_with_data(header, data)).await
+    }
+
     /// Transmit the device's Source Capabilities
     ///
     /// Could be sent from a Source or Dual Role Device
