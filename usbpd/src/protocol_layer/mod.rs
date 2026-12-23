@@ -707,11 +707,14 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
                         ) {
                             continue;
                         }
-                        return if message_types.contains(&message.header.message_type()) {
-                            Ok(message)
-                        } else {
-                            Err(ProtocolError::UnexpectedMessage)
-                        };
+                        if message_types.contains(&message.header.message_type()) {
+                            return Ok(message);
+                        }
+                        // A VDM reply can outlive an interrupted discovery. Keep the original deadline.
+                        if message.is_vdm_response() {
+                            continue;
+                        }
+                        return Err(ProtocolError::UnexpectedMessage);
                     }
                     Err(RxError::ParseError(err)) => {
                         // Per PD 3.2 Sec. 6.6.1, a corrupt header is dropped.

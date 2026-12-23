@@ -643,3 +643,39 @@ async fn discovery_uses_the_source_message_counter_and_yields_to_requests() {
         assert!(!matches_discovery(request, VdmHeaderStructured(wrong)));
     }
 }
+
+#[tokio::test]
+async fn late_discovery_response_does_not_interrupt_power_negotiation() {
+    use super::{SpecificationRevision, VdmHeaderStructured};
+
+    for new_offer in [true, false] {
+        let mut pe = Source::new(DummyDriver::new(), DummySourceDevice, false);
+        pe.state = State::Discover(VdmHeaderStructured(0xff00_8001));
+        simulate_sink_control_message(&mut pe, ControlMessageType::GoodCRC, 0);
+        pe.run_step().await.unwrap();
+        assert!(matches!(pe.state, State::Ready));
+
+        if new_offer {
+            pe.state = State::SendCapabilities;
+            simulate_sink_control_message(&mut pe, ControlMessageType::GoodCRC, 1);
+        }
+        // Discover Identity NAK arrives after the response timer has elapsed.
+        let mut data = [0; 6];
+        Header::new_data(
+            get_sink_header_template().with_spec_revision(SpecificationRevision::R2_0),
+            Counter::new_from_value(CounterType::MessageId, 0),
+            DataMessageType::VendorDefined,
+            1,
+        )
+        .to_bytes(&mut data);
+        data[2..].copy_from_slice(&0xff00_8081u32.to_le_bytes());
+        pe.protocol_layer.driver().inject_received_data(&data);
+        simulate_sink_request(&mut pe, 1, false);
+        pe.run_step().await.unwrap();
+        if !new_offer {
+            assert!(matches!(pe.state, State::Ready), "{:?}", pe.state);
+            pe.run_step().await.unwrap();
+        }
+        assert!(matches!(pe.state, State::NegotiateCapability(_)), "{:?}", pe.state);
+    }
+}
