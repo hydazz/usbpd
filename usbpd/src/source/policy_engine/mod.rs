@@ -1,4 +1,5 @@
 //! Policy engine for the implementation of a sink.
+use crate::protocol_layer::message::data::vendor_defined::{VdmCommandType, VdmHeader, VdmHeaderStructured};
 use core::marker::PhantomData;
 
 use embassy_futures::select::{Either, Either3, select, select3};
@@ -74,6 +75,7 @@ pub(crate) enum State {
     HardResetReceived,
     TransitionToDefault,
     GetSinkCap,
+    Discover(VdmHeaderStructured),
     WaitNewCapabilities,
     /// PD 3.2 Sec. 8.3.3.3.11 source EPR keep-alive. Only used in EPR mode.
     #[cfg(feature = "epr")]
@@ -539,6 +541,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                     Either3::Second(dpm_event) => match dpm_event {
                         Event::None => State::Ready,
                         Event::UpdatedSourceCapabilities => State::SendCapabilities,
+                        Event::Discover(request) => State::Discover(request),
                         Event::RequestSinkCapabilities => State::GetSinkCap,
                         Event::RequestSourceCapabilities => State::DrpGetSourceCap(Mode::Spr),
                         #[cfg(feature = "epr")]
@@ -648,6 +651,27 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
 
                 State::Startup { role_swap: false }
             }
+            State::Discover(request) => {
+                let request = *request;
+                self.protocol_layer.transmit_vdm_request(request).await?;
+                let response = self.query_response(TimerType::VDMResponse).await?;
+                let mut next = State::Ready;
+                let result = match response {
+                    Some(Message {
+                        payload: Some(Payload::Data(Data::VendorDefined((VdmHeader::Structured(reply), data)))),
+                        ..
+                    }) if matches_discovery(request, reply) => Some((reply, data)),
+                    Some(message)
+                        if message.header.message_type() != MessageType::Data(DataMessageType::VendorDefined) =>
+                    {
+                        next = self.match_message_to_state(message).await?;
+                        None
+                    }
+                    _ => None,
+                };
+                self.device_policy_manager.inform(Info::Discovery(result)).await;
+                next
+            }
             // PD 3.2 Sec. 8.3.3.2.12 (PE_SRC_Get_Sink_Cap):
             State::GetSinkCap => {
                 // Due to request from DPM, request capabilities from Attached Sink
@@ -665,37 +689,23 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                     }
                 }
 
-                // Inform the DPM of the outcome
-                let message = match self.mode {
-                    Mode::Spr => {
-                        self.protocol_layer
-                            .receive_message_type(
-                                &[MessageType::Data(DataMessageType::SinkCapabilities)],
-                                TimerType::SenderResponse,
-                            )
-                            .await
-                    }
-                    #[cfg(feature = "epr")]
-                    Mode::Epr => {
-                        self.protocol_layer
-                            .receive_message_type(
-                                &[MessageType::Extended(ExtendedMessageType::EprSinkCapabilities)],
-                                TimerType::SenderResponse,
-                            )
-                            .await
-                    }
-                };
-
+                let message = self.query_response(TimerType::SenderResponse).await?;
+                let mut next = State::Ready;
                 let response = match message {
-                    Ok(message) => match message.payload {
-                        Some(Payload::Data(Data::SinkCapabilities(caps))) => Some(caps),
-                        #[cfg(feature = "epr")]
-                        Some(Payload::Extended(Extended::EprSinkCapabilities(pdos))) => Some(SinkCapabilities(pdos)),
-                        // Handle malformed payload gracefully.
-                        _ => None,
-                    },
-                    Err(ProtocolError::RxError(RxError::ReceiveTimeout)) => None,
-                    Err(err) => return Err(Error::Protocol(err)),
+                    Some(Message {
+                        payload: Some(Payload::Data(Data::SinkCapabilities(caps))),
+                        ..
+                    }) if self.mode == Mode::Spr => Some(caps),
+                    #[cfg(feature = "epr")]
+                    Some(Message {
+                        payload: Some(Payload::Extended(Extended::EprSinkCapabilities(pdos))),
+                        ..
+                    }) if self.mode == Mode::Epr => Some(SinkCapabilities(pdos)),
+                    Some(other) => {
+                        next = self.match_message_to_state(other).await?;
+                        None
+                    }
+                    None => None,
                 };
 
                 let info = match self.mode {
@@ -705,7 +715,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                 };
                 self.device_policy_manager.inform(info).await;
 
-                State::Ready
+                next
             }
             // PD 3.2 Sec. 8.3.3.2.13 (PE_SRC_Wait_New_Capabilities):
             State::WaitNewCapabilities => {
@@ -1215,6 +1225,27 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
         epr::execute_epr_state(self, state).await
     }
 
+    // A sink can start a new AMS while an optional query is outstanding.
+    // Dispatch its request normally instead of turning it into a soft reset.
+    async fn query_response(&mut self, timer: TimerType) -> Result<Option<Message>, Error> {
+        match select(
+            TimerType::get_timer::<TIMER>(timer),
+            self.protocol_layer.receive_message(),
+        )
+        .await
+        {
+            Either::First(()) => Ok(None),
+            Either::Second(Ok(message)) => match message.header.message_type() {
+                MessageType::Control(
+                    ControlMessageType::Reject | ControlMessageType::NotSupported | ControlMessageType::Wait,
+                ) => Ok(None),
+                _ => Ok(Some(message)),
+            },
+            Either::Second(Err(ProtocolError::RxError(RxError::ReceiveTimeout | RxError::ParseError(_)))) => Ok(None),
+            Either::Second(Err(err)) => Err(err.into()),
+        }
+    }
+
     async fn match_message_to_state(&mut self, message: Message) -> Result<State, Error> {
         let state = match message.header.message_type() {
             MessageType::Data(DataMessageType::Request) => {
@@ -1406,4 +1437,12 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
     async fn get_epr_source_capabilities(&mut self) -> Result<SourceCapabilities, Error> {
         epr::get_epr_source_capabilities(&mut self.protocol_layer).await
     }
+}
+
+// Compare the raw command bits. Unrecognised commands are valid on the wire.
+fn matches_discovery(request: VdmHeaderStructured, reply: VdmHeaderStructured) -> bool {
+    request.standard_or_vid() == reply.standard_or_vid()
+        && request.0 & 0x1f == reply.0 & 0x1f
+        && reply.object_position() == 0
+        && !matches!(reply.command_type(), VdmCommandType::InitiatorREQ)
 }

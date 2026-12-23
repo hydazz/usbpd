@@ -61,7 +61,7 @@ pub enum Data {
     /// Currently parsed from the wire but not forwarded to user applications.
     // TODO: Add DevicePolicyManager callback to allow applications to handle
     // vendor-specific messages.
-    VendorDefined((vendor_defined::VdmHeader, Vec<u32, 7>)),
+    VendorDefined((vendor_defined::VdmHeader, Vec<u32, 6>)),
     /// Unknown data type.
     Unknown,
 }
@@ -137,44 +137,18 @@ impl Data {
                 }
             }
             DataMessageType::VendorDefined => {
-                // Keep for now...
-                if len < PDO_SIZE {
-                    Data::Unknown
-                } else {
-                    let num_obj = message.header.num_objects();
-                    trace!("VENDOR: {:?}, {:?}, {:?}", len, num_obj, payload);
-
-                    let header = {
-                        let raw = vendor_defined::VdmHeaderRaw(LittleEndian::read_u32(&payload[..PDO_SIZE]));
-                        match raw.vdm_type() {
-                            vendor_defined::VdmType::Unstructured => {
-                                vendor_defined::VdmHeader::Unstructured(vendor_defined::VdmHeaderUnstructured(raw.0))
-                            }
-                            vendor_defined::VdmType::Structured => {
-                                vendor_defined::VdmHeader::Structured(vendor_defined::VdmHeaderStructured(raw.0))
-                            }
-                        }
-                    };
-
-                    let data = payload[PDO_SIZE..]
-                        .as_chunks::<PDO_SIZE>()
-                        .0
-                        .iter()
-                        .take(7)
-                        .map(|buf| LittleEndian::read_u32(buf))
-                        .collect::<Vec<u32, 7>>();
-
-                    trace!("VDM RX: {:?} {:?}", header, data);
-
-                    // Keep for now...
-                    // let pkt = payload
-                    //     .chunks_exact(1)
-                    //     .take(8)
-                    //     .map(|i| i[0])
-                    //     .collect::<Vec<u8, 8>>();
-
-                    Data::VendorDefined((header, data))
+                let expected = message.header.num_objects() * PDO_SIZE;
+                if len != expected || len < PDO_SIZE {
+                    return Err(super::ParseError::InvalidLength { expected, found: len });
                 }
+                let header = vendor_defined::VdmHeader::from(LittleEndian::read_u32(payload));
+                let data = payload[PDO_SIZE..]
+                    .as_chunks::<PDO_SIZE>()
+                    .0
+                    .iter()
+                    .map(|buf| LittleEndian::read_u32(buf))
+                    .collect();
+                Data::VendorDefined((header, data))
             }
             _ => {
                 warn!("Unhandled message type");
@@ -202,7 +176,13 @@ impl Data {
                 LittleEndian::write_u32(payload, *data_object);
                 PDO_SIZE
             }
-            Self::VendorDefined(_) => unimplemented!(),
+            Self::VendorDefined((header, data)) => {
+                header.to_bytes(payload);
+                for (word, value) in payload[PDO_SIZE..].as_chunks_mut::<PDO_SIZE>().0.iter_mut().zip(data) {
+                    LittleEndian::write_u32(word, *value);
+                }
+                (1 + data.len()) * PDO_SIZE
+            }
         }
     }
 }
