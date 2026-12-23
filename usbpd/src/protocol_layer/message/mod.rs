@@ -100,6 +100,16 @@ impl Message {
         }
     }
 
+    /// A structured reply belongs to the initiator's VDM exchange. It cannot start a new one.
+    pub(crate) fn is_vdm_response(&self) -> bool {
+        use data::vendor_defined::{VdmCommandType, VdmHeader};
+        matches!(
+            &self.payload,
+            Some(Payload::Data(data::Data::VendorDefined((VdmHeader::Structured(header), _))))
+                if !matches!(header.command_type(), VdmCommandType::InitiatorREQ)
+        )
+    }
+
     /// Serialize a message to a slice, returning the number of written bytes.
     pub fn to_bytes(&self, buffer: &mut [u8]) -> usize {
         let header_len = self.header.to_bytes(buffer);

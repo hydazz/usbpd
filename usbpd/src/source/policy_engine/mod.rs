@@ -1248,6 +1248,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
 
     async fn match_message_to_state(&mut self, message: Message) -> Result<State, Error> {
         let state = match message.header.message_type() {
+            MessageType::Data(DataMessageType::VendorDefined) if message.is_vdm_response() => State::Ready,
             MessageType::Data(DataMessageType::Request) => {
                 if self.mode != Mode::Spr {
                     return Err(Error::Protocol(ProtocolError::RxError(RxError::HardReset)));
