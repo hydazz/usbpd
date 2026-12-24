@@ -20,18 +20,20 @@ use embassy_futures::select::{Either, select};
 use heapless::{Deque, Vec};
 use message::Message;
 use message::data::{Data, request};
-#[cfg(any(feature = "epr", test))]
+#[cfg(feature = "epr")]
 use message::extended::extended_control::ExtendedControlMessageType;
-use message::header::{ControlMessageType, DataMessageType, ExtendedMessageType, Header, MessageType};
+use message::header::{
+    ControlMessageType, DataMessageType, ExtendedMessageType, Header, MessageType, SpecificationRevision,
+};
 use usbpd_traits::{Driver, DriverRxError, DriverTxError};
 
-use crate::PowerRole;
-use crate::counters::{Counter, CounterType, Error as CounterError};
+use crate::counters::{Counter, CounterType};
 use crate::protocol_layer::message::data::source_capabilities::SourceCapabilities;
-#[cfg(any(feature = "epr", test))]
+#[cfg(feature = "epr")]
 use crate::protocol_layer::message::extended::Extended;
 use crate::protocol_layer::message::{ParseError, Payload};
 use crate::timers::{Timer, TimerType};
+use crate::{DataRole, PowerRole};
 
 /// Maximum message size including headers and payload.
 const MAX_MESSAGE_SIZE: usize = 272;
@@ -75,6 +77,9 @@ pub enum RxError {
     /// Driver reported a hard reset.
     #[error("hard reset")]
     HardReset,
+    /// A non-GoodCRC SOP packet declared this port's own data role.
+    #[error("conflicting SOP data roles")]
+    DataRoleConflict,
     /// A timeout during message reception.
     #[error("receive timeout")]
     ReceiveTimeout,
@@ -167,6 +172,7 @@ pub(crate) struct ProtocolLayer<DRIVER: Driver, TIMER: Timer> {
     driver: DRIVER,
     counters: Counters,
     default_header: Header,
+    max_revision: SpecificationRevision,
     extended_rx_buffer: Vec<u8, MAX_MESSAGE_SIZE>,
     extended_rx_expected: Option<(ExtendedMessageType, u16, u8)>,
     pending_rx: PendingRx<PENDING_RX_CAPACITY>,
@@ -180,6 +186,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             driver,
             counters: Default::default(),
             default_header,
+            max_revision: default_header.spec_revision().unwrap(),
             extended_rx_buffer: Vec::new(),
             extended_rx_expected: None,
             pending_rx: PendingRx::default(),
@@ -210,6 +217,40 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         &self.default_header
     }
 
+    pub fn set_data_role(&mut self, role: DataRole) {
+        self.default_header = self.default_header.with_port_data_role(role);
+    }
+
+    pub fn set_max_revision(&mut self, revision: SpecificationRevision) {
+        self.max_revision = revision;
+        self.default_header = self.default_header.with_spec_revision(revision);
+    }
+
+    pub fn max_revision(&self) -> SpecificationRevision {
+        self.max_revision
+    }
+
+    fn adopt_revision(&mut self, revision: SpecificationRevision) {
+        let agreed = if u8::from(revision) > u8::from(self.max_revision) {
+            self.max_revision
+        } else {
+            revision
+        };
+        self.default_header = self.default_header.with_spec_revision(agreed);
+    }
+
+    // Driver::receive only delivers SOP packets. Check the header before duplicate suppression,
+    // payload decoding or parking a message while waiting for GoodCRC (PD 2.0 Sec. 6.2.1.6).
+    fn check_header(&self, bytes: &[u8]) -> Result<Header, RxError> {
+        let header = Header::from_bytes(&bytes[..MSG_HEADER_SIZE])?;
+        if header.message_type() != MessageType::Control(ControlMessageType::GoodCRC)
+            && header.port_data_role() == self.default_header.port_data_role()
+        {
+            return Err(RxError::DataRoleConflict);
+        }
+        Ok(header)
+    }
+
     fn get_message_buffer() -> [u8; MAX_MESSAGE_SIZE] {
         [0u8; MAX_MESSAGE_SIZE]
     }
@@ -231,8 +272,8 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
                 Err(DriverRxError::HardReset) => return Err(RxError::HardReset),
             };
 
-            let message = Message::from_bytes(&buffer[..length])?;
-            return Ok(message);
+            self.check_header(&buffer)?;
+            return Ok(Message::from_bytes(&buffer[..length])?);
         }
     }
 
@@ -278,9 +319,9 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             }
         };
 
-        match select(timeout_fut, receive_fut).await {
-            Either::First(_) => Err(RxError::ReceiveTimeout),
-            Either::Second(receive_result) => receive_result,
+        match select(receive_fut, timeout_fut).await {
+            Either::First(receive_result) => receive_result,
+            Either::Second(_) => Err(RxError::ReceiveTimeout),
         }
     }
 
@@ -293,7 +334,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     /// revision of the message being acknowledged. Adopt the received revision before acknowledging.
     async fn park_received_message(&mut self, message: Message) -> Result<(), RxError> {
         if let Ok(revision) = message.header.spec_revision() {
-            self.default_header = self.default_header.with_spec_revision(revision);
+            self.adopt_revision(revision);
         }
 
         match self.handle_rx_ack(&message).await {
@@ -342,14 +383,12 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         Ok(())
     }
 
-    async fn transmit_inner(&mut self, buffer: &[u8]) -> Result<(), TxError> {
+    async fn transmit_inner(&mut self, buffer: &[u8]) -> Result<(), DriverTxError> {
         loop {
             match self.driver.transmit(buffer).await {
-                Ok(_) => return Ok(()),
-                Err(DriverTxError::HardReset) => return Err(TxError::HardReset),
-                Err(DriverTxError::Discarded) => {
-                    // Retry transmission.
-                }
+                Err(DriverTxError::NotSent) => continue,
+                Err(DriverTxError::Discarded) if !DRIVER::HAS_AUTO_RETRY => continue,
+                result => return result,
             }
         }
     }
@@ -372,62 +411,37 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         let mut buffer = Self::get_message_buffer();
         let size = message.to_bytes(&mut buffer);
 
-        if DRIVER::HAS_AUTO_RETRY {
-            // Hardware handles retries and verifies GoodCRC reception.
-            // Call driver.transmit() directly (not transmit_inner()) because
-            // Discarded here means all hardware retries exhausted — no point
-            // retrying in software.
-            match self.driver.transmit(&buffer[..size]).await {
-                Ok(()) => {
-                    self.counters.retry.reset();
+        self.counters.retry = Counter::new(match message.header.spec_revision() {
+            Ok(SpecificationRevision::R2_0) => CounterType::RetryPd2,
+            _ => CounterType::Retry,
+        });
+        loop {
+            match self.transmit_inner(&buffer[..size]).await {
+                Err(DriverTxError::HardReset) => return Err(TxError::HardReset.into()),
+                Err(_) => break, // Only hardware retry exhaustion escapes transmit_inner.
+                Ok(()) if DRIVER::HAS_AUTO_RETRY => {
                     _ = self.counters.tx_message.increment();
-                    trace!("Transmit success (hardware retry)");
-                    Ok(())
+                    return Ok(());
                 }
-                Err(DriverTxError::HardReset) => Err(TxError::HardReset.into()),
-                Err(DriverTxError::Discarded) => {
-                    // Per PD 3.2 Sec. 6.12.2.2.1.9 (`PRL_Tx_Transmission_Error`): increment the `MessageIDCounter` and
-                    // inform the Policy Engine of the transmission error, so the partner's stored ID is not reused.
-                    _ = self.counters.tx_message.increment();
-                    Err(ProtocolError::TransmitRetriesExceeded(self.counters.retry.max_value()))
-                }
-            }
-        } else {
-            // Software retry loop
-            self.counters.retry.reset();
-
-            loop {
-                match self.transmit_inner(&buffer[..size]).await {
-                    Ok(_) => match self.wait_for_good_crc().await {
-                        Ok(()) => {
-                            trace!("Transmit success");
-                            return Ok(());
+                Ok(()) => match self.wait_for_good_crc().await {
+                    Ok(()) => return Ok(()),
+                    Err(RxError::ReceiveTimeout | RxError::AcknowledgeMismatch(_)) => {
+                        if self.counters.retry.increment().is_err() {
+                            break;
                         }
-                        Err(RxError::ReceiveTimeout | RxError::AcknowledgeMismatch(_)) => {
-                            match self.counters.retry.increment() {
-                                Ok(_) => {
-                                    // Retry transmission, until the retry counter is exceeded.
-                                }
-                                Err(CounterError::Exceeded) => {
-                                    // Per PD 3.2 Sec. 6.12.2.2.1.9 (PRL_Tx_Transmission_Error): increment the `MessageIDCounter`
-                                    // and inform the Policy Engine of the transmission error, so the partner's stored ID is not reused.
-                                    let _ = self.counters.tx_message.increment();
-                                    return Err(ProtocolError::TransmitRetriesExceeded(
-                                        self.counters.retry.max_value(),
-                                    ));
-                                }
-                            }
-                        }
-                        Err(other) => return Err(other.into()),
-                    },
+                    }
                     Err(other) => return Err(other.into()),
-                }
+                },
             }
         }
+
+        // PD 3.2 Sec. 6.12.2.2.1.9: do not reuse an ID the partner may have stored.
+        _ = self.counters.tx_message.increment();
+        Err(ProtocolError::TransmitRetriesExceeded(self.counters.retry.max_value()))
     }
 
     /// Send a GoodCrc message to the port partner.
-    async fn transmit_good_crc(&mut self) -> Result<(), ProtocolError> {
+    async fn transmit_good_crc(&mut self) -> Result<(), RxError> {
         trace!(
             "Transmit message GoodCrc for RX message count: {}",
             self.counters.rx_message.unwrap().value()
@@ -442,7 +456,10 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         ))
         .to_bytes(&mut buffer);
 
-        Ok(self.transmit_inner(&buffer[..size]).await?)
+        self.transmit_inner(&buffer[..size]).await.map_err(|error| match error {
+            DriverTxError::HardReset => RxError::HardReset,
+            _ => RxError::UnsupportedMessage,
+        })
     }
 
     /// Handle acknowledgement and retransmission detection for a received message.
@@ -462,11 +479,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         };
 
         if !DRIVER::HAS_AUTO_GOOD_CRC && !is_good_crc {
-            match self.transmit_good_crc().await {
-                Ok(()) => {}
-                Err(ProtocolError::TxError(TxError::HardReset)) => return Err(RxError::HardReset),
-                Err(_) => return Err(RxError::UnsupportedMessage),
-            }
+            self.transmit_good_crc().await?;
         }
 
         Ok(is_retransmission)
@@ -487,7 +500,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             // chunk assembly and the acknowledgement pipeline. Only post-parse checks are repeated.
             // Update of spec revision is mirrored here.
             if let Some(message) = self.pending_rx.pop() {
-                self.default_header = self.default_header.with_spec_revision(message.header.spec_revision()?);
+                self.adopt_revision(message.header.spec_revision()?);
 
                 match message.header.message_type() {
                     MessageType::Control(ControlMessageType::Reserved)
@@ -512,7 +525,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             };
 
             // Parse header early to handle chunking.
-            let header = Header::from_bytes(&buffer[..MSG_HEADER_SIZE])?;
+            let header = self.check_header(&buffer)?;
             let message_type = header.message_type();
 
             if matches!(message_type, MessageType::Extended(_)) {
@@ -529,7 +542,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
                 };
 
                 // Update specification revision, based on the received frame.
-                self.default_header = self.default_header.with_spec_revision(header.spec_revision()?);
+                self.adopt_revision(header.spec_revision()?);
 
                 if chunked {
                     trace!(
@@ -613,7 +626,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             let message = Message::from_bytes(&buffer[..length])?;
 
             // Update specification revision, based on the received frame.
-            self.default_header = self.default_header.with_spec_revision(message.header.spec_revision()?);
+            self.adopt_revision(message.header.spec_revision()?);
 
             match message.header.message_type() {
                 MessageType::Control(ControlMessageType::Reserved) | MessageType::Data(DataMessageType::Reserved) => {
@@ -727,9 +740,9 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             }
         };
 
-        match select(timeout_fut, receive_fut).await {
-            Either::First(_) => Err(RxError::ReceiveTimeout.into()),
-            Either::Second(receive_result) => receive_result,
+        match select(receive_fut, timeout_fut).await {
+            Either::First(receive_result) => receive_result,
+            Either::Second(_) => Err(RxError::ReceiveTimeout.into()),
         }
     }
 
@@ -737,19 +750,12 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     ///
     // Per PD 3.2 Sec. 6.7.1.1
     pub async fn hard_reset(&mut self) -> Result<(), ProtocolError> {
-        // Per PD 3.2 Sec. 6.12.2.3.2, pending receive state is cleared on layer reset.
-        self.pending_rx.clear();
-        // Per PD 3.2 Sec. 6.12.2.4.1 / Tab. 8.58: the `MessageIDCounter`, the stored copy of the `MessageID` and
-        // the `RetryCounter` are all reset.
         self.reset();
-        self.counters.retry.reset();
-        // Stale chunked-assembly state must not survive a layer reset.
-        self.reset_chunked_rx();
-
         loop {
             match self.driver.transmit_hard_reset().await {
-                Ok(_) | Err(DriverTxError::HardReset) => break,
-                Err(DriverTxError::Discarded) => (),
+                Ok(()) => break,
+                Err(DriverTxError::HardReset) => return Err(TxError::HardReset.into()),
+                Err(DriverTxError::Discarded | DriverTxError::NotSent) => (),
             }
         }
 
@@ -774,7 +780,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     }
 
     /// Transmit an extended control message of the provided type.
-    #[cfg(any(feature = "epr", test))]
+    #[cfg(feature = "epr")]
     pub async fn transmit_extended_control_message(
         &mut self,
         message_type: ExtendedControlMessageType,
@@ -825,25 +831,15 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         // Buffer is already zeroed, so just advance offset.
         offset += 2;
 
-        // Transmit and wait for GoodCRC
-        if DRIVER::HAS_AUTO_RETRY {
-            match self.driver.transmit(&buffer[..offset]).await {
-                Ok(()) => {
-                    self.counters.retry.reset();
-                    _ = self.counters.tx_message.increment();
-                    Ok(())
-                }
-                Err(DriverTxError::HardReset) => Err(RxError::HardReset),
-                Err(DriverTxError::Discarded) => Err(RxError::ReceiveTimeout),
+        match self.transmit_inner(&buffer[..offset]).await {
+            Ok(()) if DRIVER::HAS_AUTO_RETRY => {
+                self.counters.retry.reset();
+                _ = self.counters.tx_message.increment();
+                Ok(())
             }
-        } else {
-            match self.transmit_inner(&buffer[..offset]).await {
-                Ok(_) => self.wait_for_good_crc().await,
-                Err(TxError::HardReset) => Err(RxError::HardReset),
-                Err(TxError::UnchunkedExtendedMessagesNotSupported | TxError::AvsVoltageAlignmentInvalid) => {
-                    unreachable!("validation should happen before transmit_inner")
-                }
-            }
+            Ok(()) => self.wait_for_good_crc().await,
+            Err(DriverTxError::HardReset) => Err(RxError::HardReset),
+            Err(_) => Err(RxError::ReceiveTimeout),
         }
     }
 
@@ -895,12 +891,6 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     ) -> Result<(), ProtocolError> {
         // Only sources can send capabilities
         debug_assert!(matches!(self.default_header.port_power_role(), PowerRole::Source));
-        // Per PD 3.2 Sec. 8.3.3.3.8: reject SPR capabilities containing EPR PDOs
-        #[cfg(feature = "epr")]
-        if source_capabilities.has_epr_pdo_in_spr_positions() {
-            return Err(ProtocolError::TxError(TxError::HardReset));
-        }
-
         let header = Header::new_data(
             self.default_header,
             self.counters.tx_message,
@@ -1000,6 +990,15 @@ impl<DRIVER: Driver, TIMER: Timer> SourceProtocolLayer<DRIVER, TIMER> {
         self.0.deconstruct()
     }
 
+    /// Race only cancellation-safe policy work and timers against the PHY's reset latch.
+    /// Driver receive/transmit operations report resets themselves.
+    pub async fn until_hard_reset<T>(&mut self, work: impl Future<Output = T>) -> Result<T, ProtocolError> {
+        match select(self.driver.wait_for_hard_reset(), work).await {
+            Either::First(()) => Err(RxError::HardReset.into()),
+            Either::Second(result) => Ok(result),
+        }
+    }
+
     /// Wait for the sink to request a capability with a Request Message.
     pub async fn wait_for_request(&mut self) -> Result<Message, ProtocolError> {
         // Only sources await a sink power request
@@ -1067,9 +1066,9 @@ mod tests {
     /// Build a `Source_Capabilities` frame with the fixed 5 V / 3 A PDO.
     fn source_caps_bytes(message_id: u8) -> [u8; 6] {
         // Header: Data `Source_Capabilities` (raw type 1), num_objects = 1,
-        // spec rev 3.x, power role sink (0), data role UFP (0), followed by one
+        // spec rev 3.x, power role source (1), data role DFP (1), followed by one
         // PDO from DUMMY_CAPABILITIES. Little-endian on the wire.
-        let header = 0x1000u16 | ((message_id as u16) << 9) | (0b10 << 6) | 0b0_0001;
+        let header = 0x1120u16 | ((message_id as u16) << 9) | (0b10 << 6) | 0b0_0001;
         let mut buffer = [0u8; 6];
         buffer[0] = (header & 0xFF) as u8;
         buffer[1] = (header >> 8) as u8;

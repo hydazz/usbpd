@@ -2,12 +2,12 @@
 //!
 //! For example, through the DPM, a device can request certain source capabilities (voltage, current),
 //! or renegotiate the power contract.
-use crate::protocol_layer::message::data::vendor_defined::VdmHeaderStructured;
 use core::future::Future;
 
 use crate::protocol_layer::message::data::request;
 use crate::protocol_layer::message::data::sink_capabilities::SinkCapabilities;
 use crate::protocol_layer::message::data::source_capabilities::SourceCapabilities;
+use crate::protocol_layer::message::data::vendor_defined::VdmHeaderStructured;
 use crate::{DataRole, SwapType};
 
 /// Events that the device policy manager can send to the policy engine.
@@ -84,7 +84,15 @@ pub trait SourceDpm: DevicePolicyManager + DrpDevicePolicyManager {}
 /// Trait for the device policy manager.
 ///
 /// This entity commands the policy engine and enforces device policy.
+///
+/// With a driver implementing [`usbpd_traits::Driver::wait_for_hard_reset`], a received
+/// Hard Reset interrupts policy futures. Make them safe to drop and allow `hard_reset` to
+/// restore default power even if a supply transition was interrupted.
 pub trait DevicePolicyManager {
+    /// Continue initial discovery without the optional CapsCounter limit (PD 2.0 Fig. 8-43,
+    /// note 2). Recovery after a Hard Reset is always bounded by NoResponseTimer.
+    const CONTINUE_DISCOVERY: bool = false;
+
     /// Respond to the Policy Engine's request for this port's current source capabilities
     ///
     /// Defaults to only default usb capability (5 V @ 3 A)

@@ -27,8 +27,10 @@ pub enum CounterType {
     Caps,
     DiscoverIdentity,
     HardReset,
+    HardResetRetry,
     MessageId,
     Retry,
+    RetryPd2,
 }
 
 impl Counter {
@@ -44,8 +46,10 @@ impl Counter {
             // Since increment() returns Err on wrap (value becomes 0), we need max_value = 3
             // to allow counter values 1, 2, 3 before wrapping, giving 3 hard reset attempts.
             CounterType::HardReset => 3,
+            CounterType::HardResetRetry => 2, // Additional attempts after a reset (PD 2.0 Sec. 6.5.7).
             CounterType::MessageId => 7,
             CounterType::Retry => 2,
+            CounterType::RetryPd2 => 3, // PD 2.0 Table 6-34
         };
 
         Self { value: 0, max_value }

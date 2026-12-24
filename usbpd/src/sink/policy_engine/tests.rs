@@ -21,7 +21,7 @@ fn simulate_source_control_message<DPM: SinkDpm>(
     control_message_type: ControlMessageType,
     message_id: u8,
 ) {
-    let header = *policy_engine.protocol_layer.header();
+    let header = get_source_header_template();
     let mut buf = [0u8; MAX_DATA_MESSAGE_SIZE];
 
     Message::new(Header::new_control(

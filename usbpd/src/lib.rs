@@ -134,7 +134,7 @@ impl From<PowerRole> for bool {
 }
 
 /// The data role of the port.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum DataRole {
     /// The port is an upstream-facing port.
@@ -168,10 +168,6 @@ enum Contract {
     Implicit, // Only present after fast role swap. Limited to max. type C current.
     TransitionToExplicit,
     Explicit(crate::protocol_layer::message::data::request::PowerSource),
-
-    // FIXME: EPR support may use this enum
-    #[allow(unused)]
-    _Invalid,
 }
 
 #[derive(Debug, Clone, Copy)]

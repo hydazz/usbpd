@@ -1,6 +1,7 @@
-//! Policy engine for the implementation of a sink.
-use crate::protocol_layer::message::data::vendor_defined::{VdmCommandType, VdmHeader, VdmHeaderStructured};
+//! Policy engine for the implementation of a source.
+use core::future::ready;
 use core::marker::PhantomData;
+use core::pin::pin;
 
 use embassy_futures::select::{Either, Either3, select, select3};
 use usbpd_traits::Driver;
@@ -16,10 +17,13 @@ use crate::protocol_layer::message::data::epr_mode;
 use crate::protocol_layer::message::data::request::PowerSource;
 #[cfg(feature = "epr")]
 use crate::protocol_layer::message::data::sink_capabilities::SinkCapabilities;
-use crate::protocol_layer::message::data::source_capabilities::{Kind, SourceCapabilities};
+use crate::protocol_layer::message::data::source_capabilities::{
+    FixedSupply, Kind, PowerDataObject, SourceCapabilities,
+};
+use crate::protocol_layer::message::data::vendor_defined::{VdmCommandType, VdmHeader, VdmHeaderStructured};
 use crate::protocol_layer::message::data::{Data, PdoKind, request};
 use crate::protocol_layer::message::extended::Extended;
-#[cfg(any(feature = "epr", test))]
+#[cfg(feature = "epr")]
 use crate::protocol_layer::message::extended::extended_control::ExtendedControlMessageType;
 use crate::protocol_layer::message::header::{
     ControlMessageType, DataMessageType, ExtendedMessageType, Header, MessageType, SpecificationRevision,
@@ -30,8 +34,18 @@ use crate::timers::{Timer, TimerType};
 use crate::{Contract, DataRole, PolicyEngineResult, PowerRole, RunResult, SwapType};
 
 #[cfg(test)]
-#[cfg(feature = "epr")]
+mod recovery_tests;
+#[cfg(all(test, feature = "epr"))]
 mod tests;
+
+/// A Hard Reset ends the PD connection but does not end the Type-C attachment
+/// (PD 2.0 Fig. 8-43, notes 7 and 8).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Connection {
+    NeverConnected,
+    Connected,
+    PreviouslyConnected,
+}
 
 /// Source capability
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -179,8 +193,12 @@ pub(crate) enum VcsState {
 pub struct Source<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> {
     pub(crate) device_policy_manager: DPM,
     pub(crate) protocol_layer: SourceProtocolLayer<DRIVER, TIMER>,
-    pub(crate) hard_reset_counter: Counter,
+    // Count unanswered reset attempts, regardless of which port initiated the first one.
+    hard_reset_counter: Counter,
     pub(crate) caps_counter: Counter,
+    connection: Connection,
+    advertised: Option<SourceCapabilities>,
+    fixed_contract: Option<FixedSupply>,
     pub(crate) state: State,
 
     pub(crate) dual_role: bool,
@@ -220,9 +238,16 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
         Self {
             device_policy_manager,
             protocol_layer: Self::new_protocol_layer(driver),
-            hard_reset_counter: Counter::new(crate::counters::CounterType::HardReset),
+            hard_reset_counter: Counter::new(crate::counters::CounterType::HardResetRetry),
             caps_counter: Counter::new(crate::counters::CounterType::Caps),
 
+            connection: if role_swap {
+                Connection::Connected
+            } else {
+                Connection::NeverConnected
+            },
+            advertised: None,
+            fixed_contract: None,
             state: State::Startup { role_swap },
             contract: Contract::default(),
             mode: Mode::default(),
@@ -236,25 +261,18 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
     /// Create a new source policy engine with dual role capabilities,
     /// with a given `driver` and device policy manager (DPM).
     pub fn new_dual_role(driver: DRIVER, device_policy_manager: DPM, role_swapped: bool) -> Self {
-        Self {
-            device_policy_manager,
-            protocol_layer: Self::new_protocol_layer(driver),
-            hard_reset_counter: Counter::new(crate::counters::CounterType::HardReset),
-            caps_counter: Counter::new(crate::counters::CounterType::Caps),
-
-            state: State::Startup {
-                role_swap: role_swapped,
-            },
-            contract: match role_swapped {
-                true => Contract::Implicit,
-                false => Contract::default(),
-            },
-            mode: Mode::default(),
-            dual_role: true,
-            vconn_source: true,
-
-            _timer: PhantomData,
+        let mut source = Self::new(driver, device_policy_manager, role_swapped);
+        source.dual_role = true;
+        if role_swapped {
+            source.contract = Contract::Implicit;
         }
+        source
+    }
+
+    /// Set the highest supported SOP revision before starting the source (default PD 3.x).
+    pub fn with_revision(mut self, revision: SpecificationRevision) -> Self {
+        self.protocol_layer.set_max_revision(revision);
+        self
     }
 
     /// Consume the policy engine and return the inner PHY driver and DPM
@@ -264,7 +282,12 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
 
     /// Set a new driver when re-attached.
     pub fn re_attach(&mut self, driver: DRIVER) {
+        let revision = self.protocol_layer.max_revision();
         self.protocol_layer = Self::new_protocol_layer(driver);
+        self.protocol_layer.set_max_revision(revision);
+        self.connection = Connection::NeverConnected;
+        self.hard_reset_counter.reset();
+        self.state = State::Startup { role_swap: false };
     }
 
     /// Run a single step in the policy engine state machine.
@@ -273,11 +296,11 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             Ok(result) => Ok(result),
             Err(Error::Protocol(protocol_error)) => {
                 let new_state = match (&self.mode, &self.state, protocol_error) {
-                    // Handle when hard reset is signaled by the driver itself.
-                    (_, _, ProtocolError::RxError(RxError::HardReset)) => Some(State::HardResetReceived),
-
-                    // Handle when hard reset is signaled by the driver itself.
-                    (_, _, ProtocolError::TxError(TxError::HardReset)) => Some(State::HardReset),
+                    // Both driver errors mean the partner initiated the reset, including during Accept.
+                    (_, _, ProtocolError::RxError(RxError::HardReset) | ProtocolError::TxError(TxError::HardReset)) => {
+                        Some(State::HardResetReceived)
+                    }
+                    (_, _, ProtocolError::RxError(RxError::DataRoleConflict)) => Some(State::ErrorRecovery),
 
                     // Handle when soft reset is signaled by the driver itself.
                     (_, _, ProtocolError::RxError(RxError::SoftReset)) => Some(State::SoftReset),
@@ -318,8 +341,13 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                         Some(State::HardReset)
                     }
 
-                    // Per PD 3.2 Sec. 8.3.3.2.3: No GoodCRC (NoResponseTimer times out) goes to Discovery or Disabled
-                    (_, State::SendCapabilities, ProtocolError::TransmitRetriesExceeded(_)) => Some(State::Discovery),
+                    // Only a source without a current PD connection returns to Discovery.
+                    // On an established link the ordinary transmission error path sends Soft_Reset.
+                    (_, State::SendCapabilities, ProtocolError::TransmitRetriesExceeded(_))
+                        if self.connection != Connection::Connected =>
+                    {
+                        Some(State::Discovery)
+                    }
 
                     // PowerSwap:     Per PD 3.2 Sec. 8.3.3.19.3.6, the Policy Engine shall transition to ErrorRecovery on RxTimeout or TxSendFail
                     // FastPowerSwap: Per PD 3.2 Sec. 8.3.3.19.5.6, the Policy Engine shall transition to ErrorRecovery on RxTimeout or TxSendFail
@@ -331,7 +359,11 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                     ) => Some(State::ErrorRecovery),
 
                     // Per PD 3.2 Sec. 8.3.3.2.5: When any Protocol Error occurs, transition to Hard Reset
-                    (_, State::TransitionSupply(_), _) => Some(State::HardReset),
+                    (
+                        _,
+                        State::TransitionSupply(_) | State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::Accept)),
+                        _,
+                    ) => Some(State::HardReset),
 
                     // Unexpected messages indicate a protocol error and demand a soft reset.
                     // Per PD 3.2 Sec. 6.8.1, Tab. 6.72 (for non-power-transitioning states).
@@ -371,10 +403,48 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
     ///
     /// The loop is only broken for unrecoverable errors, for example if the port partner is unresponsive.
     pub async fn run(&mut self) -> Result<RunResult, Error> {
+        // Keep one timer across the return to default, Startup and every unanswered offer.
+        // Only Discovery (a cancellation-safe sleep) may be interrupted by this deadline.
+        // Finish driver I/O and check at state boundaries everywhere else.
+        let mut no_response = pin!(None);
         loop {
-            let step_result = self.run_step().await?;
+            if matches!(self.state, State::HardReset | State::HardResetReceived) {
+                no_response.set(Some(TimerType::get_timer::<TIMER>(TimerType::NoResponse)));
+            } else if self.connection == Connection::Connected {
+                no_response.set(None);
+            }
 
-            if let PolicyEngineResult::Exit(run_result) = step_result {
+            if let Some(deadline) = no_response.as_mut().as_pin_mut() {
+                let expired = if matches!(self.state, State::Discovery) {
+                    match select(self.run_step(), deadline).await {
+                        Either::First(result) => {
+                            result?;
+                            continue;
+                        }
+                        Either::Second(()) => true,
+                    }
+                } else {
+                    // Start even a lazy Timer implementation on entry to Hard Reset.
+                    matches!(select(deadline, ready(())).await, Either::First(()))
+                };
+                if expired {
+                    no_response.set(None);
+                    // PD 2.0 Sec. 6.5.7: allow nHardResetCount additional resets after
+                    // the first one. A new received signal alone never consumes a retry.
+                    self.state = if self.hard_reset_counter.value() < self.hard_reset_counter.max_value() {
+                        // Keep the counter saturated until GoodCRC or a new attachment.
+                        _ = self.hard_reset_counter.increment();
+                        State::HardReset
+                    } else if self.connection == Connection::PreviouslyConnected {
+                        State::ErrorRecovery
+                    } else {
+                        State::Disabled
+                    };
+                    continue;
+                }
+            }
+
+            if let PolicyEngineResult::Exit(run_result) = self.run_step().await? {
                 return Ok(run_result);
             }
         }
@@ -389,11 +459,15 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                     self.contract = Contract::default();
                 }
                 self.mode = Default::default();
+                self.advertised = None;
+                self.fixed_contract = None;
                 self.protocol_layer.reset();
                 self.caps_counter.reset();
 
                 if *role_swap {
-                    TimerType::get_timer::<TIMER>(TimerType::SwapSourceStart).await;
+                    self.protocol_layer
+                        .until_hard_reset(TimerType::get_timer::<TIMER>(TimerType::SwapSourceStart))
+                        .await?;
                 }
 
                 self.protocol_layer.wait_for_vbus().await;
@@ -402,70 +476,43 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             }
             // PD 3.2 Sec. 8.3.3.2.2 (PE_SRC_Discovery):
             State::Discovery => {
-                // NOTE: Incrementing the CapsCounter here is not to spec,
-                // but **should** have the same behavior
-                if self.caps_counter.increment().is_err() {
-                    // If the CapsCounter saturates, enter the Disabled state
+                self.protocol_layer
+                    .until_hard_reset(TimerType::get_timer::<TIMER>(TimerType::SourceCapability))
+                    .await?;
+                if !DPM::CONTINUE_DISCOVERY && self.caps_counter.value() == self.caps_counter.max_value() {
                     State::Disabled
                 } else {
-                    // Else, re-enter SendCapabilities once the SourceCapability timer times out
-                    TimerType::get_timer::<TIMER>(TimerType::SourceCapability).await;
                     State::SendCapabilities
                 }
             }
             // PD 3.2 Sec. 8.3.3.2.3 (PE_SRC_Send_Capabilities):
-            State::SendCapabilities => {
-                // Send capabilities message
-                match self.mode {
-                    Mode::Spr => {
-                        self.protocol_layer
-                            .transmit_source_capabilities(&self.device_policy_manager.source_capabilities())
-                            .await?
-                    }
-                    #[cfg(feature = "epr")]
-                    Mode::Epr => {
-                        self.protocol_layer
-                            .transmit_epr_source_capabilities(&self.device_policy_manager.epr_source_capabilities())
-                            .await?
-                    }
-                };
-
-                // When Capabilities were sent successfully, reset the hard reset counter
-                self.hard_reset_counter.reset();
-
-                let request = self.wait_for_sink_request().await?;
-
-                State::NegotiateCapability(request)
-            }
+            State::SendCapabilities => self.send_capabilities(true).await?,
             // PD 3.2 Sec. 8.3.3.2.4 (PE_SRC_Negotiate_Capability):
             State::NegotiateCapability(power_request) => {
                 // FIXME: This should be done in the protocol layer
                 // If the request is Unknown, attempt to match to its PDO to determine the Kind & re-type the request
                 let power_request = match *power_request {
-                    PowerSource::Unknown(u) => {
-                        match self
-                            .device_policy_manager
-                            .source_capabilities()
-                            .at_object_position(u.object_position())
-                        {
-                            Some(q) => match q {
-                                Kind::FixedSupply | Kind::VariableSupply => {
-                                    request::PowerSource::FixedVariableSupply(request::FixedVariableSupply(u.0))
-                                }
-                                Kind::Battery => request::PowerSource::Battery(request::Battery(u.0)),
-                                Kind::Pps => request::PowerSource::Pps(request::Pps(u.0)),
-                                Kind::Avs => request::PowerSource::Avs(request::Avs(u.0)),
-                            },
-                            None => {
-                                trace!("Could not match Unknown Power Request to a PDO!");
-                                *power_request
+                    PowerSource::Unknown(u) => match self.advertised.at_object_position(u.object_position()) {
+                        Some(q) => match q {
+                            Kind::FixedSupply | Kind::VariableSupply => {
+                                request::PowerSource::FixedVariableSupply(request::FixedVariableSupply(u.0))
                             }
+                            Kind::Battery => request::PowerSource::Battery(request::Battery(u.0)),
+                            Kind::Pps => request::PowerSource::Pps(request::Pps(u.0)),
+                            Kind::Avs => request::PowerSource::Avs(request::Avs(u.0)),
+                        },
+                        None => {
+                            trace!("Could not match Unknown Power Request to a PDO!");
+                            *power_request
                         }
-                    }
+                    },
                     _ => *power_request,
                 };
 
-                let response = self.device_policy_manager.evaluate_request(&power_request).await;
+                let response = self
+                    .protocol_layer
+                    .until_hard_reset(self.device_policy_manager.evaluate_request(&power_request))
+                    .await?;
 
                 match response {
                     CapabilityResponse::Accept => State::TransitionSupply(power_request),
@@ -479,16 +526,20 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                     .await?;
 
                 self.contract = Contract::TransitionToExplicit;
-                self.device_policy_manager
-                    .transition_power(power_request)
-                    .await
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.transition_power(power_request))
+                    .await?
                     .map_err(|_| Error::PortPartnerUnresponsive)?;
-                self.contract = Contract::Explicit(*power_request);
 
                 self.protocol_layer
                     .transmit_control_message(ControlMessageType::PsRdy)
                     .await?;
 
+                self.contract = Contract::Explicit(*power_request);
+                self.fixed_contract = self
+                    .advertised
+                    .as_ref()
+                    .and_then(|caps| fixed_contract(caps, power_request));
                 State::Ready
             }
             // PD 3.2 Sec. 8.3.3.2.6 (PE_SRC_Ready):
@@ -568,87 +619,72 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             }
             // PD 3.2 Sec. 8.3.3.2.7 (PE_SRC_Disabled):
             State::Disabled => {
-                // This **SHOULD** put the device in a vSafe5V default power mode
-                let source_capabilities = self.device_policy_manager.source_capabilities();
-                self.device_policy_manager
-                    .transition_power(
-                        &PowerSource::new_fixed(
-                            request::CurrentRequest::Highest,
-                            request::VoltageRequest::Safe5V,
-                            &source_capabilities,
-                        )
-                        .unwrap(),
-                    )
-                    .await
-                    .map_err(|_| ProtocolError::RxError(RxError::HardReset))?;
-                // Only respond to `HardReset` Signaling
+                // Both startup and reset recovery already supply default power. Do not
+                // fabricate a Request or start a new supply transition.
                 loop {
                     if let Err(ProtocolError::RxError(RxError::HardReset)) = self.protocol_layer.receive_message().await
                     {
-                        break;
+                        break State::HardResetReceived;
                     }
                 }
-                State::HardReset
             }
             // PD 3.2 Sec. 8.3.3.2.8 (PE_SRC_Capability_Response):
             State::CapabilityResponse(response) => {
+                // PD 2.0 Fig. 8-43 note 5: compare negotiated values, not PDO positions.
+                let invalid = match (&self.advertised, self.fixed_contract) {
+                    (Some(caps), Some(contract)) => !caps.pdos().iter().any(|pdo| match pdo {
+                        PowerDataObject::FixedSupply(supply) => {
+                            supply.raw_voltage() == contract.raw_voltage()
+                                && supply.raw_max_current() >= contract.raw_max_current()
+                        }
+                        _ => false,
+                    }),
+                    _ => false,
+                };
                 let message_type = match response {
                     CapabilityResponse::Reject => ControlMessageType::Reject,
+                    CapabilityResponse::Wait if invalid => ControlMessageType::Reject,
                     CapabilityResponse::Wait => ControlMessageType::Wait,
                     _ => unreachable!(), // `Accept` does not go to this state
                 };
                 self.protocol_layer.transmit_control_message(message_type).await?;
 
-                match (self.contract, message_type) {
-                    (Contract::_Invalid, ControlMessageType::Reject) => State::HardReset,
-                    (Contract::_Invalid, _) => State::WaitNewCapabilities,
-                    (Contract::Explicit(_), _) => State::Ready,
+                match self.contract {
+                    Contract::Explicit(_) if invalid => State::HardReset,
+                    Contract::Explicit(_) => State::Ready,
                     _ => State::WaitNewCapabilities,
                 }
             }
-            // PD 3.2 Sec. 8.3.3.2.9 (PE_SRC_Hard_Reset):
-            State::HardReset => {
-                // Increment HardResetCounter
-                self.hard_reset_counter
-                    .increment()
-                    .map_err(|_| Error::PortPartnerUnresponsive)?;
-
-                // Transmit Hard Reset Signaling
-                self.protocol_layer.hard_reset().await?;
-
-                // Transition to TransitionToDefault when PSHardResetTimer times out
-                TimerType::get_timer::<TIMER>(TimerType::PSHardReset).await;
-
-                State::TransitionToDefault
-            }
-            // PD 3.2 Sec. 8.3.3.2.10 (PE_SRC_Hard_Reset_Received):
-            State::HardResetReceived => {
-                // Transition to TransitionToDefault when PSHardResetTimer times out
-                TimerType::get_timer::<TIMER>(TimerType::PSHardReset).await;
-
+            // PD 3.2 Sec. 8.3.3.2.9-10 (PE_SRC_Hard_Reset and PE_SRC_Hard_Reset_Received).
+            State::HardReset | State::HardResetReceived => {
+                if matches!(self.state, State::HardReset) {
+                    self.protocol_layer.hard_reset().await?;
+                }
+                if self.connection == Connection::Connected {
+                    self.connection = Connection::PreviouslyConnected;
+                }
+                self.protocol_layer
+                    .until_hard_reset(TimerType::get_timer::<TIMER>(TimerType::PSHardReset))
+                    .await?;
                 State::TransitionToDefault
             }
             // PD 3.2 Sec. 8.3.3.2.11 (PE_SRC_Transition_to_default):
             State::TransitionToDefault => {
-                // Notify DPM about hard reset & turn off Vconn
-                self.device_policy_manager
-                    .drive_vconn(false)
-                    .await
+                let restore_role = matches!(self.protocol_layer.header().port_data_role(), DataRole::Ufp);
+                let dpm = &mut self.device_policy_manager;
+                self.protocol_layer
+                    .until_hard_reset(async {
+                        if restore_role {
+                            dpm.swap_data_role(DataRole::Dfp).await;
+                        }
+                        dpm.drive_vconn(false).await?;
+                        dpm.hard_reset().await?;
+                        dpm.drive_vconn(true).await
+                    })
+                    .await?
                     .map_err(|_| Error::PortPartnerUnresponsive)?;
-                self.device_policy_manager
-                    .hard_reset()
-                    .await
-                    .map_err(|_| Error::PortPartnerUnresponsive)?;
-                self.device_policy_manager
-                    .drive_vconn(true)
-                    .await
-                    .map_err(|_| Error::PortPartnerUnresponsive)?;
-
-                // Done in State::Startup
-                // Hard Reset shall:
-                // - Exit EPR mode
-                // - Reset contract to default
-
+                self.protocol_layer.set_data_role(DataRole::Dfp);
+                self.vconn_source = true;
                 State::Startup { role_swap: false }
             }
             State::Discover(request) => {
@@ -669,7 +705,9 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                     }
                     _ => None,
                 };
-                self.device_policy_manager.inform(Info::Discovery(result)).await;
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.inform(Info::Discovery(result)))
+                    .await?;
                 next
             }
             // PD 3.2 Sec. 8.3.3.2.12 (PE_SRC_Get_Sink_Cap):
@@ -713,39 +751,27 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                     #[cfg(feature = "epr")]
                     Mode::Epr => Info::EprSinkCapabilities(response),
                 };
-                self.device_policy_manager.inform(info).await;
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.inform(info))
+                    .await?;
 
                 next
             }
             // PD 3.2 Sec. 8.3.3.2.13 (PE_SRC_Wait_New_Capabilities):
-            State::WaitNewCapabilities => {
-                // Transition to SendCapabilities only when the DPM indicates the source capabilities have changed
-                const WAIT_TIME_INCREMENT_S: usize = 5;
-                let mut wait_time_s: usize = 0;
-                loop {
-                    // FIXME: Determine whether to also .await upon Hard/SoftResets
-                    match select(
-                        self.device_policy_manager.get_event(),
-                        TIMER::after_millis(1000 * WAIT_TIME_INCREMENT_S as u64),
-                    )
-                    .await
-                    {
-                        Either::First(event) => {
-                            if event == Event::UpdatedSourceCapabilities {
-                                break;
-                            }
-                        }
-                        Either::Second(_timeout) => {
-                            wait_time_s += WAIT_TIME_INCREMENT_S;
-                            warn!(
-                                "{} seconds have passed waiting for updated source capabilities!",
-                                wait_time_s
-                            );
-                        }
+            State::WaitNewCapabilities => loop {
+                match select(
+                    self.protocol_layer.receive_message(),
+                    self.device_policy_manager.get_event(),
+                )
+                .await
+                {
+                    Either::First(message) => {
+                        message?;
                     }
+                    Either::Second(Event::UpdatedSourceCapabilities) => break State::SendCapabilities,
+                    Either::Second(_) => (),
                 }
-                State::SendCapabilities
-            }
+            },
             // PD 3.2 Sec. 8.3.3.2.14 (PE_SRC_EPR_Keep_Alive):
             //
             // Per PD 3.2 Sec. 6.5.14.4, a Source operating in EPR Mode responds to a received `EPR_KeepAlive` Message with
@@ -759,21 +785,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             }
             // PD 3.2 Sec. 8.3.3.2.15 (PE_SRC_Give_Source_Cap):
             #[cfg(feature = "epr")]
-            State::GiveSourceCap => {
-                match self.mode {
-                    Mode::Spr => {
-                        self.protocol_layer
-                            .transmit_source_capabilities(&self.device_policy_manager.source_capabilities())
-                            .await?
-                    }
-                    Mode::Epr => {
-                        self.protocol_layer
-                            .transmit_epr_source_capabilities(&self.device_policy_manager.epr_source_capabilities())
-                            .await?
-                    }
-                }
-                State::Ready
-            }
+            State::GiveSourceCap => self.send_capabilities(false).await?,
 
             // PD 3.2 Sec. 8.3.3.4 SOP Soft Reset & Protocol Error
             // PD 3.2 Sec. 8.3.3.4.1.1 (PE_SRC_Send_Soft_Reset)
@@ -807,15 +819,19 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             // PD 3.2 Sec. 8.3.3.6 Not Supported Message
             // PD 3.2 Sec. 8.3.3.6.1.1 (PE_SRC_Not_Supported):
             State::SendNotSupported => {
-                self.protocol_layer
-                    .transmit_control_message(ControlMessageType::NotSupported)
-                    .await?;
+                let response = match self.protocol_layer.header().spec_revision() {
+                    Ok(SpecificationRevision::R3_X) => ControlMessageType::NotSupported,
+                    _ => ControlMessageType::Reject,
+                };
+                self.protocol_layer.transmit_control_message(response).await?;
 
                 State::Ready
             }
             // PD 3.2 Sec. 8.3.3.6.1.2 (PE_SRC_Not_Supported_Received):
             State::NotSupportedReceived => {
-                self.device_policy_manager.inform(Info::NotSupportedReceived).await;
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.inform(Info::NotSupportedReceived))
+                    .await?;
                 State::Ready
             }
 
@@ -841,14 +857,17 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                     },
                 };
 
-                self.device_policy_manager
-                    .inform(Info::RemoteSourceCapabilities(caps))
-                    .await;
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.inform(Info::RemoteSourceCapabilities(caps)))
+                    .await?;
                 State::Ready
             }
             // PD 3.2 Sec. 8.3.3.19.8.1 (PE_DR_SRC_Give_Sink_Cap):
             State::DrpGiveSinkCap(mode) => {
-                let sink_caps = self.device_policy_manager.sink_capabilities().await;
+                let sink_caps = self
+                    .protocol_layer
+                    .until_hard_reset(self.device_policy_manager.sink_capabilities())
+                    .await?;
 
                 match mode {
                     Mode::Spr => {
@@ -891,7 +910,11 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
     async fn execute_data_role_swap_state(&mut self, state: DataRoleSwap) -> Result<State, Error> {
         match state {
             // PD 3.2 Sec. 8.3.3.19.1.2 (PE_DRS_DFP_UFP_Evaluate_Swap, PE_DRS_UFP_DFP_Evaluate_Swap):
-            DataRoleSwap::Evaluate => match self.device_policy_manager.evaluate_swap_request(SwapType::Data).await {
+            DataRoleSwap::Evaluate => match self
+                .protocol_layer
+                .until_hard_reset(self.device_policy_manager.evaluate_swap_request(SwapType::Data))
+                .await?
+            {
                 true => Ok(State::DrpSwap(SwapState::Data(DataRoleSwap::Accept))),
                 false => Ok(State::DrpSwap(SwapState::Data(DataRoleSwap::Reject))),
             },
@@ -905,7 +928,10 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             // PD 3.2 Sec. 8.3.3.19.1.4 (PE_DRS_DFP_UFP_Change_to_UFP_Swap, PE_DRS_UFP_DFP_Change_to_DFP_Swap):
             DataRoleSwap::Change => {
                 let new_role = DataRole::from(!bool::from(self.protocol_layer.header().port_data_role()));
-                self.device_policy_manager.swap_data_role(new_role).await;
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.swap_data_role(new_role))
+                    .await?;
+                self.protocol_layer.set_data_role(new_role);
                 Ok(State::Ready)
             }
             // PD 3.2 Sec. 8.3.3.19.1.5 (PE_DRS_DFP_UFP_Send_Swap, PE_DRS_UFP_DFP_Send_Swap):
@@ -952,7 +978,11 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
     async fn execute_power_role_swap_state(&mut self, state: PowerRoleSwap) -> Result<State, Error> {
         match state {
             // PD 3.2 Sec. 8.3.3.19.3.2 (PE_PRS_SRC_SNK_Evaluate_Swap):
-            PowerRoleSwap::Evaluate => match self.device_policy_manager.evaluate_swap_request(SwapType::Power).await {
+            PowerRoleSwap::Evaluate => match self
+                .protocol_layer
+                .until_hard_reset(self.device_policy_manager.evaluate_swap_request(SwapType::Power))
+                .await?
+            {
                 true => Ok(State::DrpSwap(SwapState::Power(PowerRoleSwap::Accept))),
                 false => Ok(State::DrpSwap(SwapState::Power(PowerRoleSwap::Reject))),
             },
@@ -965,12 +995,16 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             }
             // PD 3.2 Sec. 8.3.3.19.3.4 (PE_PRS_SRC_SNK_Transition_to_off):
             PowerRoleSwap::TransitionToOff => {
-                self.device_policy_manager.disable().await;
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.disable())
+                    .await?;
                 Ok(State::DrpSwap(SwapState::Power(PowerRoleSwap::AssertRd)))
             }
             // PD 3.2 Sec. 8.3.3.19.3.5 (PE_PRS_SRC_SNK_Assert_Rd):
             PowerRoleSwap::AssertRd => {
-                self.device_policy_manager.cc_sink().await;
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.cc_sink())
+                    .await?;
                 Ok(State::DrpSwap(SwapState::Power(PowerRoleSwap::WaitSourceOn)))
             }
             // PD 3.2 Sec. 8.3.3.19.3.6 (PE_PRS_SRC_SNK_Wait_Source_on):
@@ -1032,29 +1066,33 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
     async fn execute_fast_power_role_swap_state(&mut self, state: FastPowerRoleSwap) -> Result<State, Error> {
         match state {
             // PD 3.2 Sec. 8.3.3.19.5.2 (PE_FRS_SRC_SNK_Evaluate_Swap):
-            FastPowerRoleSwap::Evaluate => match self.device_policy_manager.fr_swap_signaled().await {
+            FastPowerRoleSwap::Evaluate => match self
+                .protocol_layer
+                .until_hard_reset(self.device_policy_manager.fr_swap_signaled())
+                .await?
+            {
                 true => Ok(State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::Accept))),
                 false => Ok(State::HardReset),
             },
             // PD 3.2 Sec. 8.3.3.19.5.3 (PE_FRS_SRC_Accept):
             FastPowerRoleSwap::Accept => {
-                match self
-                    .protocol_layer
+                self.protocol_layer
                     .transmit_control_message(ControlMessageType::Accept)
-                    .await
-                {
-                    Ok(_) => Ok(State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::TransitionToOff))),
-                    _ => Ok(State::HardReset), // Soft Reset shall **not** be initiated in this case
-                }
+                    .await?;
+                Ok(State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::TransitionToOff)))
             }
             // PD 3.2 Sec. 8.3.3.19.5.4 (PE_FRS_SRC_Transition_to_off):
             FastPowerRoleSwap::TransitionToOff => {
-                self.device_policy_manager.discharge_vbus().await;
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.discharge_vbus())
+                    .await?;
                 Ok(State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::AssertRd)))
             }
             // PD 3.2 Sec. 8.3.3.19.5.5 (PE_FRS_SRC_Assert_Rd):
             FastPowerRoleSwap::AssertRd => {
-                self.device_policy_manager.cc_sink().await;
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.cc_sink())
+                    .await?;
                 Ok(State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::WaitSourceOn)))
             }
             // PD 3.2 Sec. 8.3.3.19.5.6 (PE_FRS_SRC_Wait_Source_on):
@@ -1121,7 +1159,11 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                 }
             }
             // PD 3.2 Sec. 8.3.3.20.2 (PE_VCS_Evaluate_Swap):
-            VcsState::EvaluateSwap => match self.device_policy_manager.evaluate_vconn_swap_request().await {
+            VcsState::EvaluateSwap => match self
+                .protocol_layer
+                .until_hard_reset(self.device_policy_manager.evaluate_vconn_swap_request())
+                .await?
+            {
                 true => Ok(State::VconnSwap {
                     source,
                     state: VcsState::AcceptSwap,
@@ -1172,9 +1214,9 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             }
             // PD 3.2 Sec. 8.3.3.20.6 (PE_VCS_Turn_Off_Vconn):
             VcsState::TurnOffVconn => {
-                self.device_policy_manager
-                    .drive_vconn(false)
-                    .await
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.drive_vconn(false))
+                    .await?
                     .map_err(|_| Error::ReconnectionRequired)?;
                 match source {
                     VcsSwapSource::Message => Ok(State::Ready),
@@ -1184,9 +1226,9 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             }
             // PD 3.2 Sec. 8.3.3.20.7 (PE_VCS_Turn_On_Vconn):
             VcsState::TurnOnVconn => {
-                self.device_policy_manager
-                    .drive_vconn(true)
-                    .await
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.drive_vconn(true))
+                    .await?
                     .map_err(|_| Error::ReconnectionRequired)?;
                 Ok(State::VconnSwap {
                     source,
@@ -1206,9 +1248,9 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             }
             // PD 3.2 Sec. 8.3.3.20.9 (PE_VCS_Force_Vconn):
             VcsState::VcsForceVconn => {
-                self.device_policy_manager
-                    .drive_vconn(true)
-                    .await
+                self.protocol_layer
+                    .until_hard_reset(self.device_policy_manager.drive_vconn(true))
+                    .await?
                     .map_err(|_| Error::ReconnectionRequired)?;
                 match source {
                     VcsSwapSource::Message => Ok(State::Ready),
@@ -1229,20 +1271,20 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
     // Dispatch its request normally instead of turning it into a soft reset.
     async fn query_response(&mut self, timer: TimerType) -> Result<Option<Message>, Error> {
         match select(
-            TimerType::get_timer::<TIMER>(timer),
             self.protocol_layer.receive_message(),
+            TimerType::get_timer::<TIMER>(timer),
         )
         .await
         {
-            Either::First(()) => Ok(None),
-            Either::Second(Ok(message)) => match message.header.message_type() {
+            Either::Second(()) => Ok(None),
+            Either::First(Ok(message)) => match message.header.message_type() {
                 MessageType::Control(
                     ControlMessageType::Reject | ControlMessageType::NotSupported | ControlMessageType::Wait,
                 ) => Ok(None),
                 _ => Ok(Some(message)),
             },
-            Either::Second(Err(ProtocolError::RxError(RxError::ReceiveTimeout | RxError::ParseError(_)))) => Ok(None),
-            Either::Second(Err(err)) => Err(err.into()),
+            Either::First(Err(ProtocolError::RxError(RxError::ReceiveTimeout | RxError::ParseError(_)))) => Ok(None),
+            Either::First(Err(err)) => Err(err.into()),
         }
     }
 
@@ -1251,7 +1293,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             MessageType::Data(DataMessageType::VendorDefined) if message.is_vdm_response() => State::Ready,
             MessageType::Data(DataMessageType::Request) => {
                 if self.mode != Mode::Spr {
-                    return Err(Error::Protocol(ProtocolError::RxError(RxError::HardReset)));
+                    return Ok(State::HardReset);
                 }
 
                 match message.payload {
@@ -1263,7 +1305,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
             #[cfg(feature = "epr")]
             MessageType::Data(DataMessageType::EprRequest) => {
                 if self.mode != Mode::Epr {
-                    return Err(Error::Protocol(ProtocolError::RxError(RxError::HardReset)));
+                    return Ok(State::HardReset);
                 }
 
                 match message.payload {
@@ -1379,6 +1421,40 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
         Ok(state)
     }
 
+    // Retain the acknowledged list to decode the next Request, even if policy has since changed.
+    async fn send_capabilities(&mut self, negotiate: bool) -> Result<State, Error> {
+        if negotiate && !DPM::CONTINUE_DISCOVERY {
+            _ = self.caps_counter.increment();
+        }
+        let caps = match self.mode {
+            Mode::Spr => {
+                let caps = self.device_policy_manager.source_capabilities();
+                #[cfg(feature = "epr")]
+                if caps.has_epr_pdo_in_spr_positions() {
+                    return Ok(State::HardReset);
+                }
+                self.protocol_layer.transmit_source_capabilities(&caps).await?;
+                caps
+            }
+            #[cfg(feature = "epr")]
+            Mode::Epr => {
+                let caps = self.device_policy_manager.epr_source_capabilities();
+                self.protocol_layer.transmit_epr_source_capabilities(&caps).await?;
+                caps
+            }
+        };
+        self.advertised = Some(caps);
+        if !negotiate {
+            return Ok(State::Ready);
+        }
+
+        // GoodCRC establishes a connection even if the following Request is rejected.
+        self.connection = Connection::Connected;
+        self.caps_counter.reset();
+        self.hard_reset_counter.reset();
+        Ok(State::NegotiateCapability(self.wait_for_sink_request().await?))
+    }
+
     /// Wait for the sink to request a capability after the source has published all capabilities.
     /// Handles both SPR & EPR Modes.
     async fn wait_for_sink_request(&mut self) -> Result<request::PowerSource, Error> {
@@ -1446,4 +1522,23 @@ fn matches_discovery(request: VdmHeaderStructured, reply: VdmHeaderStructured) -
         && request.0 & 0x1f == reply.0 & 0x1f
         && reply.object_position() == 0
         && !matches!(reply.command_type(), VdmCommandType::InitiatorREQ)
+}
+
+// An RDO encodes the PDO position, not the voltage. Preserve the accepted voltage and
+// current ceiling before a subsequent advertisement reuses that position. With GiveBack,
+// the lower field is a minimum. Capability Mismatch can describe demand above the offer.
+fn fixed_contract(caps: &SourceCapabilities, request: &PowerSource) -> Option<FixedSupply> {
+    let PowerSource::FixedVariableSupply(rdo) = request else {
+        return None;
+    };
+    let PowerDataObject::FixedSupply(pdo) = caps.pdos().get(usize::from(rdo.object_position().checked_sub(1)?))? else {
+        return None;
+    };
+    let limit = if rdo.giveback_flag() {
+        rdo.raw_operating_current()
+    } else {
+        // An unset maximum cannot lower the operating current of an accepted request.
+        rdo.raw_max_operating_current().max(rdo.raw_operating_current())
+    };
+    Some(pdo.with_raw_max_current(limit.min(pdo.raw_max_current())))
 }

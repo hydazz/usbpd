@@ -46,7 +46,7 @@ pub enum TimerType {
     /// PSTransitionTimer, EPR Mode (tPSTransition, 830–1020 ms).
     #[cfg(feature = "epr")]
     PSTransitionEpr,
-    /// SenderResponseTimer (tSenderResponse, 27–33 ms).
+    /// SenderResponseTimer (tSenderResponse, 24–30 ms for PD 2.0, 27–33 ms for PD 3.2).
     SenderResponse,
     /// SinkEPREnterTimer (tEnterEPR, 450–550 ms).
     #[cfg(feature = "epr")]
