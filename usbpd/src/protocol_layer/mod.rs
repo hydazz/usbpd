@@ -15,6 +15,7 @@ pub mod message;
 
 use core::future::Future;
 use core::marker::PhantomData;
+use core::task::Poll;
 
 use embassy_futures::select::{Either, select};
 use heapless::{Deque, Vec};
@@ -98,6 +99,9 @@ pub enum RxError {
 #[derive(thiserror::Error, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum TxError {
+    /// A new SOP message took precedence over a pending transmission.
+    #[error("interrupted by received message")]
+    Interrupted,
     /// Driver reported a hard reset.
     #[error("hard reset")]
     HardReset,
@@ -383,7 +387,9 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         Ok(())
     }
 
-    async fn transmit_inner(&mut self, buffer: &[u8]) -> Result<(), DriverTxError> {
+    // GoodCRC and chunk requests belong to the protocol layer. They do not
+    // start a policy exchange that could yield to an incoming message.
+    async fn transmit_protocol_reply(&mut self, buffer: &[u8]) -> Result<(), DriverTxError> {
         loop {
             match self.driver.transmit(buffer).await {
                 Err(DriverTxError::NotSent) => continue,
@@ -391,6 +397,34 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
                 result => return result,
             }
         }
+    }
+
+    // PD 2.0 Sec. 6.8 and 6.9.2.2.5. A busy line alone is not a received
+    // message. Only a new, acknowledged SOP frame supersedes the pending TX.
+    fn check_collision(&mut self) -> Result<(), ProtocolError> {
+        if !DRIVER::HAS_AUTO_GOOD_CRC || !matches!(self.default_header.port_power_role(), PowerRole::Source) {
+            return Ok(());
+        }
+        // Poll only the driver's cancellation-safe receive. A full receive
+        // could start a chunk request, which cannot be cancelled mid-write.
+        while let Poll::Ready(received) = embassy_futures::poll_once(self.receive_simple()) {
+            let message = received?;
+            let kind = message.header.message_type();
+            if kind == MessageType::Control(ControlMessageType::GoodCRC) {
+                continue;
+            }
+            if kind == MessageType::Control(ControlMessageType::SoftReset) {
+                self.reset();
+                return Err(RxError::SoftReset.into());
+            }
+            if self.update_rx_message_counter(&message) || kind == MessageType::Control(ControlMessageType::Ping) {
+                continue;
+            }
+            self.pending_rx.push(message);
+            _ = self.counters.tx_message.increment();
+            return Err(TxError::Interrupted.into());
+        }
+        Ok(())
     }
 
     /// Transmit a message.
@@ -416,9 +450,14 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             _ => CounterType::Retry,
         });
         loop {
-            match self.transmit_inner(&buffer[..size]).await {
+            match self.driver.transmit(&buffer[..size]).await {
+                Err(DriverTxError::NotSent) => {
+                    self.check_collision()?;
+                    continue;
+                }
+                Err(DriverTxError::Discarded) if !DRIVER::HAS_AUTO_RETRY => continue,
                 Err(DriverTxError::HardReset) => return Err(TxError::HardReset.into()),
-                Err(_) => break, // Only hardware retry exhaustion escapes transmit_inner.
+                Err(DriverTxError::Discarded) => break,
                 Ok(()) if DRIVER::HAS_AUTO_RETRY => {
                     _ = self.counters.tx_message.increment();
                     return Ok(());
@@ -456,10 +495,12 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         ))
         .to_bytes(&mut buffer);
 
-        self.transmit_inner(&buffer[..size]).await.map_err(|error| match error {
-            DriverTxError::HardReset => RxError::HardReset,
-            _ => RxError::UnsupportedMessage,
-        })
+        self.transmit_protocol_reply(&buffer[..size])
+            .await
+            .map_err(|error| match error {
+                DriverTxError::HardReset => RxError::HardReset,
+                _ => RxError::UnsupportedMessage,
+            })
     }
 
     /// Handle acknowledgement and retransmission detection for a received message.
@@ -828,7 +869,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         // Buffer is already zeroed, so just advance offset.
         offset += 2;
 
-        match self.transmit_inner(&buffer[..offset]).await {
+        match self.transmit_protocol_reply(&buffer[..offset]).await {
             Ok(()) if DRIVER::HAS_AUTO_RETRY => {
                 self.counters.retry.reset();
                 _ = self.counters.tx_message.increment();

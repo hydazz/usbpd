@@ -22,7 +22,9 @@ pub enum DriverRxError {
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum DriverTxError {
-    /// A collision or rejected write prevented this transmission. Retry with the same MessageID.
+    /// A collision or rejected write prevented this transmission. If an incoming
+    /// SOP frame won the bus, make it available to the next receive immediately.
+    /// Otherwise the protocol layer can retry with the same MessageID.
     #[error("transmission did not start")]
     NotSent,
 

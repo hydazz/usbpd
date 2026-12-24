@@ -300,6 +300,22 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                     }
                     (_, _, ProtocolError::RxError(RxError::DataRoleConflict)) => Some(State::ErrorRecovery),
 
+                    // PD 2.0 Sec. 6.7.1: yield the first message of an AMS to the
+                    // incoming message. Ready processes the parked packet first.
+                    (
+                        _,
+                        State::SendCapabilities
+                        | State::GetSinkCap
+                        | State::DrpGetSourceCap(_)
+                        | State::DrpSwap(SwapState::Data(DataRoleSwap::Send))
+                        | State::DrpSwap(SwapState::Power(PowerRoleSwap::Send))
+                        | State::VconnSwap {
+                            state: VcsState::SendSwap,
+                            ..
+                        },
+                        ProtocolError::TxError(TxError::Interrupted),
+                    ) => Some(State::Ready),
+
                     // Handle when soft reset is signaled by the driver itself.
                     (_, _, ProtocolError::RxError(RxError::SoftReset)) => Some(State::SoftReset),
 
@@ -335,9 +351,11 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
 
                     // Per PD 3.2 Sec. 6.3.13: If the Soft_Reset Message fails, a Hard Reset shall be initiated.
                     // This handles the case where we're trying to send/receive a soft reset and it fails.
-                    (_, State::SoftReset | State::SendSoftReset, ProtocolError::TransmitRetriesExceeded(_)) => {
-                        Some(State::HardReset)
-                    }
+                    (
+                        _,
+                        State::SoftReset | State::SendSoftReset,
+                        ProtocolError::TransmitRetriesExceeded(_) | ProtocolError::TxError(TxError::Interrupted),
+                    ) => Some(State::HardReset),
 
                     // Only a source without a current PD connection returns to Discovery.
                     // On an established link the ordinary transmission error path sends Soft_Reset.
@@ -366,7 +384,9 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SourceDpm> Source<DRIVER, TIMER, DPM> {
                     // Unexpected messages indicate a protocol error and demand a soft reset.
                     // Per PD 3.2 Sec. 6.8.1, Tab. 6.72 (for non-power-transitioning states).
                     // Note: This must come AFTER TransitionSupply check above.
-                    (_, _, ProtocolError::UnexpectedMessage) => Some(State::SendSoftReset),
+                    (_, _, ProtocolError::UnexpectedMessage | ProtocolError::TxError(TxError::Interrupted)) => {
+                        Some(State::SendSoftReset)
+                    }
 
                     // Per PD 3.2 Tab. 6.72: Unsupported messages in Ready state get Not_Supported response.
                     (_, State::Ready, ProtocolError::RxError(RxError::UnsupportedMessage)) => {
