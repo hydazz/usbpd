@@ -152,7 +152,7 @@ enum VcsState {
 #[derive(Debug)]
 pub struct Sink<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> {
     device_policy_manager: DPM,
-    protocol_layer: SinkProtocolLayer<DRIVER, TIMER>,
+    pub(crate) protocol_layer: SinkProtocolLayer<DRIVER, TIMER>,
     contract: Contract,
     hard_reset_counter: Counter,
     source_capabilities: Option<SourceCapabilities>,
@@ -249,6 +249,8 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
                         // This is because the `Source` lost power before the fast swapping `Sink` could keep it alive.
                         Some(State::ErrorRecovery)
                     }
+
+                    (_, _, ProtocolError::RxError(RxError::DataRoleConflict)) => Some(State::ErrorRecovery),
 
                     // Handle when hard reset is signaled by the driver itself.
                     (_, _, ProtocolError::RxError(RxError::HardReset) | ProtocolError::TxError(TxError::HardReset)) => {
@@ -749,6 +751,10 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
 
                 // Notify DPM about hard reset (DPM should transition to default power level)
                 self.device_policy_manager.hard_reset().await;
+                if matches!(self.protocol_layer.header().port_data_role(), DataRole::Dfp) {
+                    self.device_policy_manager.swap_data_role(DataRole::Ufp).await;
+                    self.protocol_layer.set_data_role(DataRole::Ufp);
+                }
 
                 // Reset protocol layer (per PD 3.2 Sec. 6.8.3: "Protocol Layers shall be reset as for Soft Reset")
                 self.protocol_layer.reset();
@@ -928,6 +934,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
                     DataRole::Dfp => DataRole::Ufp,
                 };
                 self.device_policy_manager.swap_data_role(new_role).await;
+                self.protocol_layer.set_data_role(new_role);
                 Ok(State::Ready(false))
             }
             // PD 3.2 Sec. 8.3.3.19.1.5 (PE_DRS_DFP_UFP_Send_Swap, PE_DRS_UFP_DFP_Send_Swap):

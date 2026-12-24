@@ -22,7 +22,12 @@ pub enum DriverRxError {
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum DriverTxError {
+    /// A collision or rejected write prevented this transmission. Retry with the same MessageID.
+    #[error("transmission did not start")]
+    NotSent,
+
     /// Concurrent receive in progress or excessive noise on the line.
+    /// With [`Driver::HAS_AUTO_RETRY`], report this only after the hardware exhausts its retries.
     #[error("transmission discarded")]
     Discarded,
 
@@ -47,7 +52,20 @@ pub trait Driver {
     /// Wait for availability of VBus voltage.
     fn wait_for_vbus(&mut self) -> impl Future<Output = ()>;
 
-    /// Receive a packet.
+    /// Wait for and consume a received Hard Reset while the source is waiting on policy or a timer.
+    ///
+    /// Override this with a cancellation-safe interrupt or latch wait. Leave ordinary messages
+    /// queued. A reset takes priority over simultaneous completion, including in `transmit`,
+    /// `transmit_hard_reset` and `receive`, which run separately from this wait.
+    ///
+    /// Returning from this future cancels the current source policy operation. The default
+    /// leaves reset detection to the normal receive and transmit paths.
+    fn wait_for_hard_reset(&mut self) -> impl Future<Output = ()> {
+        core::future::pending()
+    }
+
+    /// Receive a port partner packet (SOP). Route cable and debug packets separately.
+    /// The protocol layer may cancel this wait on a timeout or policy event.
     fn receive(&mut self, buffer: &mut [u8]) -> impl Future<Output = Result<usize, DriverRxError>>;
 
     /// Transmit a packet.

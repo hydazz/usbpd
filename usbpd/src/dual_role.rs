@@ -9,7 +9,7 @@ use crate::sink::policy_engine::{Error as SinkError, Sink};
 use crate::source::device_policy_manager::SourceDpm;
 use crate::source::policy_engine::{Error as SourceError, Source};
 use crate::timers::Timer;
-use crate::{PowerRole, RunResult};
+use crate::{DataRole, PowerRole, RunResult};
 
 /// Errors that can occur in the either the sink or source policy engine state machine.
 #[derive(Debug)]
@@ -50,59 +50,42 @@ where
         }
     }
 
-    /// Run the sink's state machine continuously.
+    /// Run the port's state machine continuously.
     ///
     /// The loop is only broken for unrecoverable errors, for example if the port partner is unresponsive.
     ///
     /// NOTE: This function consumes the Dual Role Port Driver. A new driver must be constructed after an error is returned
     pub async fn run(mut self, initial_role: PowerRole) -> Result<(), Error> {
         let mut role = initial_role;
-        let mut role_swapped = false;
-
+        // PR_Swap changes the power role only. Preserve any preceding DR_Swap.
+        let mut data_role = match initial_role {
+            PowerRole::Source => DataRole::Dfp,
+            PowerRole::Sink => DataRole::Ufp,
+        };
+        let mut swapped = false;
         loop {
             (self.driver, self.device_policy_manager) = match role {
                 PowerRole::Source => {
-                    let (driver, dpm) =
-                        Self::run_source_until_swap(self.driver, self.device_policy_manager, role_swapped).await?;
+                    let mut source =
+                        Source::<_, TIMER, _>::new_dual_role(self.driver, self.device_policy_manager, swapped);
+                    source.protocol_layer.set_data_role(data_role);
+                    let result = source.run().await.map_err(Error::Source)?;
+                    debug_assert!(matches!(result, RunResult::SwapToSink));
+                    data_role = source.protocol_layer.header().port_data_role();
                     role = PowerRole::Sink;
-                    role_swapped = true;
-                    (driver, dpm)
+                    source.deconstruct()
                 }
                 PowerRole::Sink => {
-                    let (driver, dpm) = Self::run_sink_until_swap(self.driver, self.device_policy_manager).await?;
+                    let mut sink = Sink::<_, TIMER, _>::new_dual_role(self.driver, self.device_policy_manager);
+                    sink.protocol_layer.set_data_role(data_role);
+                    let result = sink.run().await.map_err(Error::Sink)?;
+                    debug_assert!(matches!(result, RunResult::SwapToSource));
+                    data_role = sink.protocol_layer.header().port_data_role();
                     role = PowerRole::Source;
-                    role_swapped = true;
-                    (driver, dpm)
+                    sink.deconstruct()
                 }
             };
-        }
-    }
-
-    /// An `Ok(...)` result means that a power role swap to Source has been executed,
-    /// and to start running the port as a Source
-    async fn run_sink_until_swap(driver: DRIVER, device_policy_manager: DPM) -> Result<(DRIVER, DPM), Error> {
-        let mut sink = Sink::<DRIVER, TIMER, DPM>::new_dual_role(driver, device_policy_manager);
-
-        match sink.run().await {
-            Ok(RunResult::SwapToSource) => Ok(sink.deconstruct()),
-            Err(err) => Err(Error::Sink(err)),
-            Ok(_) => unreachable!(),
-        }
-    }
-
-    /// An `Ok(...)` result means that a power role swap to Sink has been executed,
-    /// and to start running the port as a Sink
-    async fn run_source_until_swap(
-        driver: DRIVER,
-        device_policy_manager: DPM,
-        role_swapped: bool,
-    ) -> Result<(DRIVER, DPM), Error> {
-        let mut source = Source::<DRIVER, TIMER, DPM>::new_dual_role(driver, device_policy_manager, role_swapped);
-
-        match source.run().await {
-            Ok(RunResult::SwapToSink) => Ok(source.deconstruct()),
-            Err(err) => Err(Error::Source(err)),
-            Ok(_) => unreachable!(),
+            swapped = true;
         }
     }
 }

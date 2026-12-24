@@ -5,6 +5,22 @@ All notable changes to the `usbpd` and `usbpd-traits` crates are documented here
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Sources distinguish a received Hard Reset from a locally initiated reset. Implement
+  `Driver::wait_for_hard_reset` to interrupt timers and cancellation-safe policy operations.
+  With automatic retries, `DriverTxError::NotSent` retries a collision or rejected write
+  with the same MessageID. Reserve `Discarded` for hardware retry exhaustion.
+- Use `Source::with_revision` to limit the SOP revision and
+  `DevicePolicyManager::CONTINUE_DISCOVERY` to keep advertising to a silent sink.
+- Sources recover failed renegotiations according to connection history and reject
+  invalid fixed contracts before resetting. Disabled sources stay at default power
+  without calling `transition_power` for a synthetic request.
+- A conflicting SOP data role now produces `RxError::DataRoleConflict` and requires
+  Type-C ErrorRecovery. Drivers must route cable and debug packets separately.
+
 ## [3.1.0] — `usbpd`
 
 ### Added
