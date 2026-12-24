@@ -123,8 +123,9 @@ impl Driver for &Port {
             let Some(frame) = self.rx.take() else {
                 return Poll::Pending;
             };
-            buf[..frame.len()].copy_from_slice(&frame);
-            Poll::Ready(Ok(frame.len()))
+            let length = 2 + 4 * usize::from(frame[1] >> 4);
+            buf[..length].copy_from_slice(&frame[..length]);
+            Poll::Ready(Ok(length))
         })
         .await
     }
@@ -402,6 +403,62 @@ fn rejected_replacement_requires_reset_only_if_the_old_limit_is_unavailable() {
         assert_eq!(port.messages(), [CAPS, ACCEPT, PS_RDY, CAPS, REJECT]);
         assert_eq!(port.resets_sent.borrow().len(), usize::from(invalid));
         assert_eq!(port.transitions.get(), 1);
+    }
+}
+
+#[test]
+fn only_a_new_request_displaces_a_pending_reoffer() {
+    for duplicate in [true, false] {
+        let port = Port::new();
+        let mut source = port.source();
+        let mut run = pin!(source.run());
+        assert!(poll_once(run.as_mut()).is_pending());
+        *port.caps.borrow_mut() = offers(&[(5, 3000)]);
+        port.hold_tx.set(true);
+        port.event.set(Event::UpdatedSourceCapabilities);
+        assert!(poll_once(run.as_mut()).is_pending());
+        let mut request = REQUEST;
+        if !duplicate {
+            request[1] |= 2;
+        }
+        port.rx.set(Some(request));
+        port.results.borrow_mut().push_back(Err(DriverTxError::NotSent));
+        port.hold_tx.set(false);
+        assert!(poll_once(run.as_mut()).is_pending());
+        let sent = port.tx.borrow();
+        if duplicate {
+            assert_eq!(port.messages(), [CAPS, ACCEPT, PS_RDY, CAPS, CAPS]);
+            assert_eq!(sent[3].message_id(), sent[4].message_id());
+        } else {
+            assert_eq!(port.messages(), [CAPS, ACCEPT, PS_RDY, CAPS, ACCEPT, PS_RDY]);
+            assert_eq!(sent[3].message_id() + 1, sent[4].message_id());
+            assert_eq!(port.transitions.get(), 2);
+        }
+        assert!(port.resets_sent.borrow().is_empty());
+    }
+}
+
+#[test]
+fn a_ping_does_not_interrupt_but_a_soft_reset_restarts_the_exchange() {
+    for (packet, id, response) in [(0x45, 1, CAPS), (0x4d, 0, ACCEPT)] {
+        let port = Port::new();
+        let mut source = port.source();
+        let mut run = pin!(source.run());
+        assert!(poll_once(run.as_mut()).is_pending());
+        port.hold_tx.set(true);
+        port.event.set(Event::UpdatedSourceCapabilities);
+        assert!(poll_once(run.as_mut()).is_pending());
+        port.rx.set(Some([packet, id << 1, 0, 0, 0, 0]));
+        port.results.borrow_mut().push_back(Err(DriverTxError::NotSent));
+        port.hold_tx.set(false);
+        assert!(poll_once(run.as_mut()).is_pending());
+        let sent = port.tx.borrow();
+        assert_eq!(sent[4].message_type(), response);
+        assert_eq!(
+            sent[4].message_id(),
+            if response == CAPS { sent[3].message_id() } else { 0 }
+        );
+        assert!(port.resets_sent.borrow().is_empty());
     }
 }
 
